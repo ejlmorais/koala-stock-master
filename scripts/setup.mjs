@@ -165,6 +165,40 @@ await sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS pack_size numeric(12,3) 
 // — pack_size mantém-se como o total derivado (inner_per_order × units_per_inner).
 await sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS packaging jsonb`;
 
+// Recipiente de contagem: o que se conta na prateleira e se mostra nas vistas
+// (Garrafa de 70 cl, Lata de 785 g, Balde de 3 kg). A capacidade vem NA
+// UNIDADE DE STOCK; NULL = o produto conta-se diretamente na unidade. Vendas,
+// receitas e receções continuam na unidade de stock — o recipiente só muda a
+// forma de contar e de mostrar.
+await sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS container_name text`;
+await sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS container_qty numeric(12,3)`;
+// Capacidade em vigor no momento de cada contagem: permite ler uma contagem
+// antiga em recipientes mesmo que a capacidade do produto seja corrigida depois.
+await sql`ALTER TABLE stock_counts ADD COLUMN IF NOT EXISTS container_qty numeric(12,3)`;
+// Regras do recipiente, garantidas pela base de dados (valem também para
+// scripts que escrevem em products sem passar pela API):
+//  - nome e capacidade andam juntos, e a capacidade é positiva;
+//  - um produto com recipiente não tem campos de contagem com multiplicador
+//    («Embalagens*50»): o que se escreve já são recipientes e a capacidade
+//    seria aplicada duas vezes (2 × 50 × 50).
+await sql`ALTER TABLE products DROP CONSTRAINT IF EXISTS products_container_pair`;
+await sql`
+  ALTER TABLE products ADD CONSTRAINT products_container_pair CHECK (
+    (container_name IS NULL AND container_qty IS NULL)
+    OR (container_name IS NOT NULL AND btrim(container_name) <> '' AND container_qty > 0)
+  )`;
+await sql`ALTER TABLE products DROP CONSTRAINT IF EXISTS products_container_no_multiplier`;
+await sql`
+  ALTER TABLE products ADD CONSTRAINT products_container_no_multiplier CHECK (
+    container_qty IS NULL
+    OR count_parts IS NULL
+    OR array_to_string(count_parts, chr(10)) !~ '[*][0-9]+([.,][0-9]+)?[[:space:]]*($|\n)'
+  )`;
+// O preço guarda-se por unidade de stock mas escreve-se por recipiente (uma
+// lata de 785 g a 7,15 € são 0,009108 €/g): com 4 casas, o preço por lata
+// voltava do servidor alterado em vários cêntimos.
+await sql`ALTER TABLE products ALTER COLUMN price_net TYPE numeric(14,6)`;
+
 // Small key/value switchboard (e.g. sales_decrement on/off).
 await sql`
   CREATE TABLE IF NOT EXISTS app_settings (

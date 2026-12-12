@@ -1,4 +1,6 @@
 import { sql, type Area, type MovementReason } from './db';
+import { ApiError } from './api';
+import { ceilToContainers } from './containers';
 
 export interface MovementInput {
   productId: number;
@@ -45,6 +47,7 @@ export async function stockLevels(area?: Area) {
 export async function lowStockAlerts() {
   return sql()`
     SELECT p.id AS product_id, p.name, p.unit, p.area, p.category, p.min_level,
+           p.container_name, p.container_qty,
            COALESCE(SUM(l.qty), 0) AS qty
     FROM products p
     LEFT JOIN stock_levels l ON l.product_id = p.id
@@ -56,48 +59,146 @@ export async function lowStockAlerts() {
 
 export interface CountInput {
   productId: number;
-  qty: number; // counted total (parts already summed, '!' parts excluded)
+  qty: number; // counted total IN THE STOCK UNIT (parts summed, '!' parts excluded)
   parts?: Record<string, number> | null;
   note?: string | null;
+  /**
+   * Capacity of the counting container the caller converted with (bottles →
+   * cl); null/absent = counted directly in the stock unit.
+   */
+  containerQty?: number | null;
 }
+
+function sameCapacity(a: number | null, b: number | null): boolean {
+  if (a === null || b === null) return a === b;
+  return Math.abs(a - b) < 0.0005;
+}
+
+// Serve os dois clientes: uma página antiga tem mesmo de ser atualizada; a
+// página nova atualiza-se sozinha e só falta confirmar e voltar a guardar.
+const REGIME_CHANGED =
+  'Nada foi guardado — atualize a página, confirme esses produtos e guarde de novo.';
 
 /**
  * Records a batch of stock counts: stores each typed value (with per-part
  * breakdown) in stock_counts, and applies the difference to stock_levels via
  * an 'adjustment' movement. Skips the movement when nothing changed but still
- * keeps the count in the history.
+ * keeps the count in the history. The product's counting-container capacity
+ * at this moment is stored with the count, so the history can always be read
+ * back in containers (bottles, cans…) even if the capacity is fixed later.
+ *
+ * Two guarantees:
+ *  - Regime: `qty` only means something against the scale the caller used.
+ *    Each entry says which capacity it converted with; if that is not the
+ *    product's capacity now (it gained, lost or changed its container, or the
+ *    caller is an old client that does not know about containers), the whole
+ *    batch is refused (409) before anything is written.
+ *  - Atomicity: the batch is ONE transaction. Each product row is locked
+ *    first (in id order, so two phones saving at once cannot deadlock), then
+ *    count, movement and level are written by a single statement that reads
+ *    the level after the lock — two simultaneous counts of the same product
+ *    end at the value of the last one, never at a mix of both.
+ *
+ * Unknown or inactive products are skipped; the result lists what was written.
  */
 export async function submitCounts(counts: CountInput[], countedBy: string | null) {
-  const results = [];
+  const s = sql();
+  const ids = [...new Set(counts.map((c) => c.productId))];
+  const rows = (await s`
+    SELECT id, name, area, container_qty FROM products
+    WHERE id = ANY(${ids}::int[]) AND active`) as {
+    id: number;
+    name: string;
+    area: Area;
+    container_qty: string | null;
+  }[];
+  const byId = new Map(rows.map((r) => [Number(r.id), r]));
+
+  const mismatched: string[] = [];
+  const entries: { c: CountInput; area: Area; stored: number | null; qty: number }[] = [];
   for (const c of counts) {
-    const products = await sql()`
-      SELECT id, area FROM products WHERE id = ${c.productId} AND active`;
-    const product = products[0] as { id: number; area: Area } | undefined;
+    const product = byId.get(c.productId);
     if (!product) continue;
-
-    const rows = await sql()`
-      SELECT COALESCE(SUM(qty), 0) AS qty FROM stock_levels WHERE product_id = ${c.productId}`;
-    const previous = Number(rows[0]?.qty ?? 0);
-    const delta = c.qty - previous;
-
-    await sql()`
-      INSERT INTO stock_counts (product_id, qty, parts, previous_qty, note, counted_by)
-      VALUES (${c.productId}, ${c.qty}, ${c.parts ? JSON.stringify(c.parts) : null}::jsonb,
-              ${previous}, ${c.note ?? null}, ${countedBy})`;
-
-    if (delta !== 0) {
-      await applyMovement({
-        productId: c.productId,
-        area: product.area,
-        delta,
-        reason: 'adjustment',
-        refType: 'count',
-        note: c.note ?? null,
-        createdBy: countedBy,
-      });
+    const stored = product.container_qty == null ? null : Number(product.container_qty);
+    if (!sameCapacity(stored, c.containerQty ?? null)) {
+      mismatched.push(product.name);
+      continue;
     }
-    results.push({ product_id: c.productId, qty: c.qty, previous, delta });
+    // Levels are numeric(12,3): round first so float noise (0.1 × 3) never
+    // produces a phantom movement that stores as 0.000.
+    entries.push({ c, area: product.area, stored, qty: Math.round(c.qty * 1000) / 1000 });
   }
+  if (mismatched.length > 0) {
+    throw new ApiError(
+      409,
+      `A forma de contar mudou em: ${[...new Set(mismatched)].join(', ')}. ${REGIME_CHANGED}`,
+    );
+  }
+  if (entries.length === 0) return [];
+  entries.sort((a, b) => a.c.productId - b.c.productId);
+
+  // Lock + re-check of the capacity: divides by zero (aborting everything)
+  // if a capacity was changed between the check above and this transaction.
+  const locks = entries.map(
+    (e) => s`
+      SELECT 1 / (CASE WHEN container_qty IS NOT DISTINCT FROM ${e.stored}::numeric
+                       THEN 1 ELSE 0 END) AS ok
+      FROM products WHERE id = ${e.c.productId}::int FOR NO KEY UPDATE`,
+  );
+  const writes = entries.map((e) => {
+    const note = e.c.note ?? null;
+    return s`
+      WITH cur AS (
+        SELECT COALESCE(SUM(qty), 0) AS qty
+        FROM stock_levels WHERE product_id = ${e.c.productId}::int
+      ), ins AS (
+        INSERT INTO stock_counts
+          (product_id, qty, parts, previous_qty, note, counted_by, container_qty)
+        SELECT p.id, ${e.qty}::numeric, ${e.c.parts ? JSON.stringify(e.c.parts) : null}::jsonb,
+               cur.qty, ${note}::text, ${countedBy}::text, p.container_qty
+        FROM products p, cur
+        WHERE p.id = ${e.c.productId}::int AND p.active
+        RETURNING previous_qty
+      ), mov AS (
+        INSERT INTO stock_movements
+          (product_id, area, delta, reason, ref_type, note, created_by)
+        SELECT ${e.c.productId}::int, ${e.area}::text, ${e.qty}::numeric - ins.previous_qty,
+               'adjustment', 'count', ${note}::text, ${countedBy}::text
+        FROM ins
+        WHERE ${e.qty}::numeric - ins.previous_qty <> 0
+      ), lvl AS (
+        INSERT INTO stock_levels (product_id, area, qty, updated_at)
+        SELECT ${e.c.productId}::int, ${e.area}::text, ${e.qty}::numeric - ins.previous_qty, now()
+        FROM ins
+        WHERE ${e.qty}::numeric - ins.previous_qty <> 0
+        ON CONFLICT (product_id, area)
+        DO UPDATE SET qty = stock_levels.qty + EXCLUDED.qty, updated_at = now()
+      )
+      SELECT previous_qty FROM ins`;
+  });
+
+  let out: unknown[];
+  try {
+    out = await s.transaction([...locks, ...writes]);
+  } catch (err) {
+    if ((err as { code?: string }).code === '22012') {
+      throw new ApiError(409, `A forma de contar mudou enquanto guardava. ${REGIME_CHANGED}`);
+    }
+    throw err;
+  }
+
+  const results: { product_id: number; qty: number; previous: number; delta: number }[] = [];
+  entries.forEach((e, i) => {
+    const written = (out[locks.length + i] as { previous_qty: string }[] | undefined)?.[0];
+    if (!written) return; // deactivated in the meantime: nothing was written
+    const previous = Number(written.previous_qty);
+    results.push({
+      product_id: e.c.productId,
+      qty: e.qty,
+      previous,
+      delta: Math.round((e.qty - previous) * 1000) / 1000,
+    });
+  });
   return results;
 }
 
@@ -107,6 +208,9 @@ export async function submitCounts(counts: CountInput[], countedBy: string | nul
  * 1:1 × units_per_sale): média semanal ponderada — 70% as 2 semanas mais
  * recentes, 30% as 2 anteriores — com margem de segurança percentual
  * (app_settings 'min_level_margin_pct', default 20) e arredondado para cima.
+ * Produtos com recipiente de contagem arredondam para cima a recipientes
+ * inteiros (o mínimo de uma garrafa de 70 cl é 1 garrafa, nunca «0,2
+ * garrafas»); os restantes, à unidade de stock.
  * Só altera produtos com consumo no período; os restantes mantêm o mínimo
  * definido à mão.
  */
@@ -141,25 +245,38 @@ export async function recomputeMinLevels(dry: boolean) {
       GROUP BY 1, 2
     )
     SELECT c.product_id, p.name, p.min_level AS old_min,
+           p.unit, p.container_name, p.container_qty,
            COALESCE(SUM(c.q) FILTER (WHERE c.half = 'recent'), 0) AS recent,
            COALESCE(SUM(c.q) FILTER (WHERE c.half = 'older'), 0) AS older
     FROM consumo c
     JOIN products p ON p.id = c.product_id AND p.active
-    GROUP BY c.product_id, p.name, p.min_level
+    GROUP BY c.product_id, p.name, p.min_level, p.unit, p.container_name, p.container_qty
     ORDER BY p.name`;
 
-  const changes: { id: number; name: string; old: number | null; novo: number }[] = [];
+  const changes: {
+    id: number;
+    name: string;
+    old: number | null;
+    novo: number;
+    unit: string;
+    container_name: string | null;
+    container_qty: number | null;
+  }[] = [];
   for (const r of rows) {
     const recent = Number(r.recent ?? 0);
     const older = Number(r.older ?? 0);
     if (recent + older <= 0) continue;
     const weekly = 0.7 * (recent / 2) + 0.3 * (older / 2);
-    const novo = Math.ceil(weekly * (1 + margin / 100));
+    const containerQty = r.container_qty == null ? null : Number(r.container_qty);
+    const novo = ceilToContainers(weekly * (1 + margin / 100), containerQty);
     changes.push({
       id: r.product_id as number,
       name: r.name as string,
       old: r.old_min == null ? null : Number(r.old_min),
       novo,
+      unit: r.unit as string,
+      container_name: (r.container_name as string | null) ?? null,
+      container_qty: containerQty,
     });
   }
   if (!dry) {
@@ -172,7 +289,7 @@ export async function recomputeMinLevels(dry: boolean) {
 
 export async function countHistory(opts: { productId?: number; limit: number }) {
   return sql()`
-    SELECT c.*, p.name AS product_name, p.unit, p.area, p.category
+    SELECT c.*, p.name AS product_name, p.unit, p.area, p.category, p.container_name
     FROM stock_counts c
     JOIN products p ON p.id = c.product_id
     WHERE (${opts.productId ?? null}::int IS NULL OR c.product_id = ${opts.productId ?? null})
@@ -192,7 +309,8 @@ export async function changesSinceLastCount(productIds: number[]) {
            SUM(m.delta) AS delta, COUNT(*) AS movements
     FROM stock_movements m
     WHERE m.product_id = ANY(${productIds})
-      AND COALESCE(m.ref_type, '') <> 'count'
+      -- O acerto de uma correção de capacidade não muda o que foi contado.
+      AND COALESCE(m.ref_type, '') NOT IN ('count', 'container_change')
       AND m.created_at > COALESCE(
         (SELECT MAX(c.created_at) FROM stock_counts c WHERE c.product_id = m.product_id),
         '1970-01-01'::timestamptz)
@@ -204,10 +322,10 @@ export async function changesSinceLastCount(productIds: number[]) {
 export async function latestCounts() {
   return sql()`
     SELECT DISTINCT ON (product_id)
-           product_id, qty, parts, counted_by,
+           product_id, qty, parts, counted_by, container_qty,
            to_char(created_at AT TIME ZONE 'Europe/Lisbon', 'YYYY-MM-DD') AS counted_on
     FROM stock_counts
-    ORDER BY product_id, created_at DESC`;
+    ORDER BY product_id, created_at DESC, id DESC`;
 }
 
 export async function movements(opts: {
@@ -217,7 +335,7 @@ export async function movements(opts: {
   limit: number;
 }) {
   return sql()`
-    SELECT m.*, p.name AS product_name
+    SELECT m.*, p.name AS product_name, p.unit, p.container_name, p.container_qty
     FROM stock_movements m
     JOIN products p ON p.id = m.product_id
     WHERE (${opts.productId ?? null}::int IS NULL OR m.product_id = ${opts.productId ?? null})

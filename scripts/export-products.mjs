@@ -32,6 +32,12 @@ export const HEADERS = [
   'id', 'ativo', 'nome', 'area', 'categoria', 'unidade', 'un_pack',
   'fornecedores', 'preco_siva', 'preco_pack', 'iva', 'ponto_encomenda', 'campos_contagem',
   'zonesoft', 'por_venda', 'notas', 'stock_atual (info)', 'valor_stock (info)',
+  // Recipiente de contagem (só informação — edita-se na app). O un_pack, o
+  // preco_siva, o ponto_encomenda e o stock_atual estão SEMPRE na unidade de
+  // stock (cl, g, kg…), mesmo quando o produto se conta em garrafas ou latas;
+  // as duas últimas colunas mostram os mesmos valores em recipientes.
+  'recipiente (info)', 'capacidade_recipiente (info)',
+  'stock_em_recipientes (info)', 'ponto_encomenda_em_recipientes (info)',
 ];
 
 const rows = await sql`
@@ -42,6 +48,11 @@ const rows = await sql`
   ORDER BY p.area, p.category NULLS LAST, p.name`;
 
 const num = (v) => (v === null || v === undefined ? '' : String(Number(v)));
+/** Uma quantidade na unidade de stock, em recipientes (vazio se o produto não tem recipiente). */
+const inContainers = (qty, p) =>
+  qty === null || qty === undefined || !(Number(p.container_qty) > 0)
+    ? ''
+    : String(Math.round((Number(qty) / Number(p.container_qty)) * 100) / 100);
 const table = rows.map((p) => [
   String(p.id),
   p.active ? 'sim' : 'não',
@@ -52,7 +63,7 @@ const table = rows.map((p) => [
   num(p.pack_size),
   p.supplier ?? '',
   num(p.price_net),
-  p.price_net !== null ? String(Math.round(Number(p.price_net) * Number(p.pack_size) * 10000) / 10000) : '',
+  p.price_net !== null ? String(Math.round(Number(p.price_net) * Number(p.pack_size) * 1e6) / 1e6) : '',
   num(p.iva),
   num(p.min_level),
   (p.count_parts ?? []).join(','),
@@ -61,6 +72,10 @@ const table = rows.map((p) => [
   p.notes ?? '',
   num(p.total_qty),
   p.price_net !== null ? (Number(p.total_qty) * Number(p.price_net)).toFixed(2) : '',
+  p.container_name ?? '',
+  num(p.container_qty),
+  inContainers(p.total_qty, p),
+  inContainers(p.min_level, p),
 ]);
 
 const quote = (v) => `"${String(v).replaceAll('"', '""')}"`;

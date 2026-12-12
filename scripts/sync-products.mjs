@@ -4,6 +4,7 @@
  *
  *   node scripts/sync-products.mjs exports/produtos.csv         # dry run (diff)
  *   node scripts/sync-products.mjs exports/produtos.csv --apply # write changes
+ *   … --apply --force  # grava também linhas exportadas com outra forma de contar
  *
  * Matches rows by `id`. Rows with empty id are created. Products in the DB
  * but absent from the file are only reported — never deleted (use ativo=não
@@ -27,6 +28,7 @@ for (const file of ['.env.local', '.env']) {
 }
 
 const APPLY = process.argv.includes('--apply');
+const FORCE = process.argv.includes('--force');
 const file = process.argv.slice(2).find((a) => !a.startsWith('--'));
 if (!file) {
   console.error('Uso: node scripts/sync-products.mjs <ficheiro.csv> [--apply]');
@@ -75,8 +77,12 @@ const numOrNull = (v) => {
 };
 
 const [header, ...lines] = parseCsv(readFileSync(file, 'utf8'));
+// As colunas «(info)» nunca se leem como editáveis (ponto_encomenda_em_recipientes
+// começa como ponto_encomenda e está noutra escala).
 const col = (name) => {
-  const i = header.findIndex((h) => h.trim().toLowerCase().startsWith(name));
+  const i = header.findIndex(
+    (h) => h.trim().toLowerCase().startsWith(name) && !h.toLowerCase().includes('(info)'),
+  );
   if (i === -1) throw new Error(`coluna "${name}" não encontrada no ficheiro`);
   return i;
 };
@@ -89,6 +95,8 @@ const C = {
 };
 // Optional column (older files may not have it)
 const precoPackIdx = header.findIndex((h) => h.trim().toLowerCase().startsWith('preco_pack'));
+// Capacidade do recipiente quando o ficheiro foi exportado (ficheiros antigos não a têm).
+const capIdx = header.findIndex((h) => h.trim().toLowerCase().startsWith('capacidade_recipiente'));
 
 function rowToProduct(r) {
   return {
@@ -112,6 +120,7 @@ function rowToProduct(r) {
     zonesoft_name: String(r[C.zonesoft] ?? '').trim() || null,
     units_per_sale: numOrNull(r[C.por_venda]) ?? 1,
     notes: String(r[C.notas] ?? '').trim() || null,
+    file_cq: capIdx === -1 ? undefined : numOrNull(r[capIdx]),
   };
 }
 
@@ -123,7 +132,7 @@ function rowToProduct(r) {
 function resolvePackPrice(next, current) {
   if (next.preco_pack === null) return;
   const pack = next.pack_size > 0 ? next.pack_size : 1;
-  const fromPack = Math.round((next.preco_pack / pack) * 10000) / 10000;
+  const fromPack = Math.round((next.preco_pack / pack) * 1e6) / 1e6;
   const dbPrice = current.price_net === null ? null : Number(current.price_net);
   const unitEdited = (next.price_net ?? null) !== (dbPrice ?? null);
   const packEdited = fromPack !== (dbPrice ?? null);
@@ -131,6 +140,59 @@ function resolvePackPrice(next, current) {
   else if (packEdited && unitEdited) {
     console.log(`  ⚠️  [${next.id}] ${next.name}: preço unitário e por pack ambos alterados — usa o por pack (${fromPack})`);
     next.price_net = fromPack;
+  }
+}
+
+/**
+ * Produtos com recipiente de contagem (Garrafa de 70 cl…): o ficheiro não
+ * conhece o recipiente, por isso há duas armadilhas a evitar.
+ *  - Campos de contagem com multiplicador («Garrafas*70») não podem voltar a
+ *    um produto com recipiente (a capacidade seria aplicada duas vezes; a
+ *    base de dados recusa-os): mantêm-se os campos atuais.
+ *  - O ponto_encomenda do ficheiro está na unidade de stock. Um «2» escrito a
+ *    pensar em garrafas ficaria 2 cl: avisa-se, com a conversão à vista.
+ */
+function guardContainer(next, current) {
+  // Ficheiro exportado com outra forma de contar (antes da migração, ou antes
+  // de a capacidade mudar): o mínimo, a unidade, o nome, a embalagem e o
+  // preço dele estão noutra escala. Mantêm-se os da base de dados (--force
+  // grava-os na mesma).
+  const dbCq = current.container_qty == null ? null : Number(current.container_qty);
+  const fileCq = next.file_cq === undefined ? null : next.file_cq;
+  const sameRegime =
+    next.file_cq === undefined ? dbCq === null : (dbCq ?? null) === (fileCq ?? null) ||
+      (dbCq !== null && fileCq !== null && Math.abs(dbCq - fileCq) < 0.0005);
+  if (!sameRegime && !FORCE) {
+    console.log(
+      `  ⚠️  [${next.id}] ${next.name}: o ficheiro é de quando se contava ${fileCq ? `com recipiente de ${fileCq}` : 'sem recipiente'} ` +
+        `e agora ${dbCq ? `conta-se em ${String(current.container_name).toLowerCase()} de ${dbCq} ${current.unit}` : 'conta-se sem recipiente'} — ` +
+        'nome, unidade, un_pack, preço, ponto_encomenda e campos ficam como estão (exporte de novo, ou --force)',
+    );
+    next.name = current.name;
+    next.unit = current.unit;
+    next.pack_size = Number(current.pack_size);
+    next.price_net = current.price_net === null ? null : Number(current.price_net);
+    next.min_level = current.min_level === null ? null : Number(current.min_level);
+    next.count_parts = current.count_parts ?? [];
+    return;
+  }
+  const cq = Number(current.container_qty);
+  if (!(cq > 0)) return;
+  const noun = String(current.container_name ?? 'recipiente').toLowerCase();
+  if (next.count_parts.some((p) => /\*\d+(?:[.,]\d+)?$/.test(p))) {
+    console.log(
+      `  ⚠️  [${next.id}] ${next.name}: conta-se em ${noun} — campos com multiplicador ` +
+        `(«${next.count_parts.join(',')}») ignorados; os campos atuais mantêm-se`,
+    );
+    next.count_parts = current.count_parts ?? [];
+  }
+  const dbMin = current.min_level === null ? null : Number(current.min_level);
+  if (next.min_level !== null && next.min_level !== dbMin) {
+    const n = Math.round((next.min_level / cq) * 100) / 100;
+    console.log(
+      `  ⚠️  [${next.id}] ${next.name}: ponto_encomenda ${next.min_level} ${current.unit} = ${n} ${noun} ` +
+        `(a coluna está em ${current.unit}; para ${next.min_level} ${noun} escreva ${Math.round(next.min_level * cq * 1000) / 1000})`,
+    );
   }
 }
 
@@ -163,7 +225,7 @@ for (const line of lines) {
   if (!next.name) continue;
   if (next.id === null) {
     if (next.price_net === null && next.preco_pack !== null) {
-      next.price_net = Math.round((next.preco_pack / (next.pack_size > 0 ? next.pack_size : 1)) * 10000) / 10000;
+      next.price_net = Math.round((next.preco_pack / (next.pack_size > 0 ? next.pack_size : 1)) * 1e6) / 1e6;
     }
     creates.push(next);
     continue;
@@ -175,6 +237,7 @@ for (const line of lines) {
     console.log(`⚠️  id ${next.id} («${next.name}») não existe na base de dados — ignorado`);
     continue;
   }
+  guardContainer(next, current);
   const changed = FIELDS.filter(([, get]) => {
     const a = get(current);
     const b = get(next);

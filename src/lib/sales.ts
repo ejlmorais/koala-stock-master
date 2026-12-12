@@ -62,18 +62,34 @@ export async function syncCatalog(session?: Awaited<ReturnType<typeof zonesoftLo
 export async function storeDay(day: ZsDailySales): Promise<SyncResult> {
   const { date, items, grossTotal, raw } = day;
 
-  // Reverse stock effects of a previous sync of this date.
-  const prior = await sql()`
+  // A physical count is an absolute truth point: sales that happened BEFORE a
+  // product's latest count are already reflected in it, so applying them
+  // again would double-subtract. Only sales on/after the count date move stock.
+  const countDates = new Map<number, string>();
+  for (const row of await sql()`
+    SELECT product_id,
+           to_char(MAX(created_at AT TIME ZONE 'Europe/Lisbon'), 'YYYY-MM-DD') AS last_count
+    FROM stock_counts GROUP BY product_id`) {
+    countDates.set(row.product_id as number, row.last_count as string);
+  }
+  // Reverse stock effects of a previous sync of this date — but only for
+  // products that will be re-applied below. A product counted AFTER this date
+  // already has those sales inside its count: giving them back without taking
+  // them again (stockApplies is false for it) would add them to the stock.
+  // Its old movements stay as they were.
+  const prior = (await sql()`
     SELECT id, product_id, area, delta FROM stock_movements
-    WHERE reason = 'sale' AND ref_type = 'sale_day' AND ref_id = ${date}`;
+    WHERE reason = 'sale' AND ref_type = 'sale_day' AND ref_id = ${date}`).filter((m) => {
+    const lastCount = countDates.get(m.product_id as number);
+    return !lastCount || date >= lastCount;
+  });
   for (const m of prior) {
     await sql()`
       UPDATE stock_levels SET qty = qty - ${m.delta}, updated_at = now()
       WHERE product_id = ${m.product_id} AND area = ${m.area}`;
   }
   await sql()`
-    DELETE FROM stock_movements
-    WHERE reason = 'sale' AND ref_type = 'sale_day' AND ref_id = ${date}`;
+    DELETE FROM stock_movements WHERE id = ANY(${prior.map((m) => m.id as number)}::int[])`;
 
   await sql()`
     INSERT INTO sales_days (sale_date, gross_total, items_count, raw, synced_at)
@@ -103,16 +119,6 @@ export async function storeDay(day: ZsDailySales): Promise<SyncResult> {
       .filter(Boolean)
   );
 
-  // A physical count is an absolute truth point: sales that happened BEFORE a
-  // product's latest count are already reflected in it, so applying them
-  // again would double-subtract. Only sales on/after the count date move stock.
-  const countDates = new Map<number, string>();
-  for (const row of await sql()`
-    SELECT product_id,
-           to_char(MAX(created_at AT TIME ZONE 'Europe/Lisbon'), 'YYYY-MM-DD') AS last_count
-    FROM stock_counts GROUP BY product_id`) {
-    countDates.set(row.product_id as number, row.last_count as string);
-  }
   const stockApplies = (productId: number, category: string | null) => {
     const categoryOn = category != null && autoCategories.has(category.toLowerCase());
     if (!decrementEnabled && !categoryOn) return false;

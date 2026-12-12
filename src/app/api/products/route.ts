@@ -1,5 +1,6 @@
 import { sql, isArea } from '@/lib/db';
 import { withApi, readJson, requireString, ApiError } from '@/lib/api';
+import { parseContainer, parseCountParts, partsHaveMultiplier } from '@/lib/containers';
 
 export const GET = withApi(async (req) => {
   const area = req.nextUrl.searchParams.get('area');
@@ -20,9 +21,23 @@ export const POST = withApi(async (req) => {
   const name = requireString(body.name, 'name');
   const area = body.area ?? 'bar';
   if (!isArea(area)) throw new ApiError(400, 'area must be "bar" or "kitchen"');
+  const container = parseContainer(body.container_name, body.container_qty);
+  const parts =
+    body.count_parts === undefined || body.count_parts === null
+      ? null
+      : parseCountParts(body.count_parts);
+  // Com recipiente, a capacidade já converte o que se escreve: um campo com
+  // multiplicador aplicava-a duas vezes.
+  if (container.qty !== null && partsHaveMultiplier(parts)) {
+    throw new ApiError(
+      400,
+      'count_parts cannot carry a *N multiplier on a product with a counting container',
+    );
+  }
   const rows = await sql()`
     INSERT INTO products (name, unit, area, zonesoft_name, units_per_sale, min_level,
-                          category, supplier, price_net, iva, notes, count_parts, pack_size, packaging)
+                          category, supplier, price_net, iva, notes, count_parts, pack_size, packaging,
+                          container_name, container_qty)
     VALUES (${name}, ${(body.unit as string) ?? 'un'}, ${area},
             ${(body.zonesoft_name as string) ?? null},
             ${(body.units_per_sale as number) ?? 1},
@@ -32,12 +47,13 @@ export const POST = withApi(async (req) => {
             ${(body.price_net as number) ?? null},
             ${(body.iva as number) ?? null},
             ${(body.notes as string) ?? null},
-            ${(body.count_parts as string[]) ?? null},
+            ${parts}::text[],
             ${(body.pack_size as number) ?? 1},
-            ${body.packaging ? JSON.stringify(body.packaging) : null}::jsonb)
+            ${body.packaging ? JSON.stringify(body.packaging) : null}::jsonb,
+            ${container.name}, ${container.qty})
     ON CONFLICT (name) DO NOTHING
     RETURNING *`;
-  if (!rows[0]) throw new ApiError(409, `product "${name}" already exists`);
+  if (!rows[0]) throw new ApiError(422, `Já existe um produto chamado «${name}» (pode estar desativado).`);
   return { product: rows[0] };
 });
 
