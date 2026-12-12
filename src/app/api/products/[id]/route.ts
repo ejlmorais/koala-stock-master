@@ -110,6 +110,13 @@ export const PATCH = withApi(async (req, params) => {
     }
   }
 
+  // Artigos dos fornecedores: { aviludo: {code,name,qty?,pack?} | […], makro: … }.
+  // qty = quanto entra no stock (na unidade do produto) por 1 unidade
+  // encomendada desse artigo; pack = nome dessa unidade («Pack (5 sacos)»).
+  // Substitui o objeto inteiro.
+  const aliasesProvided = body.supplier_aliases !== undefined;
+  const aliases = aliasesProvided ? cleanAliases(body.supplier_aliases) : null;
+
   const minProvided = body.min_level !== undefined;
   const packProvided = body.pack_size !== undefined && body.pack_size !== null;
   const packagingProvided = body.packaging !== undefined;
@@ -145,6 +152,9 @@ export const PATCH = withApi(async (req, params) => {
                  THEN ${(body.iva as number) ?? null} ELSE iva END,
       notes = CASE WHEN ${body.notes !== undefined}
                    THEN ${(body.notes as string) ?? null} ELSE notes END,
+      supplier_aliases = CASE WHEN ${aliasesProvided}
+                              THEN ${aliases ? JSON.stringify(aliases) : null}::jsonb
+                              ELSE supplier_aliases END,
       count_parts = CASE WHEN ${partsProvided} THEN ${parts}::text[] ELSE count_parts END,
       pack_size = CASE WHEN ${packProvided}
                        THEN ${(body.pack_size as number) ?? null}
@@ -258,3 +268,34 @@ export const DELETE = withApi(async (_req, params) => {
 });
 
 export const OPTIONS = withApi(async () => ({}));
+
+type AliasEntry = { code?: string; name?: string; qty?: number; pack?: string };
+
+/** Valida supplier_aliases (ver PATCH). null/{} apaga. */
+function cleanAliases(raw: unknown): Record<string, AliasEntry | AliasEntry[]> | null {
+  if (raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError(400, 'supplier_aliases must be an object { source: entry | entry[] }');
+  }
+  const out: Record<string, AliasEntry | AliasEntry[]> = {};
+  for (const [source, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[a-z0-9_-]{1,30}$/.test(source)) throw new ApiError(400, `invalid alias source «${source}»`);
+    const list = (Array.isArray(value) ? value : [value]).map((v) => {
+      if (!v || typeof v !== 'object') throw new ApiError(400, `invalid alias entry for ${source}`);
+      const e = v as Record<string, unknown>;
+      const entry: AliasEntry = {};
+      if (e.code != null && String(e.code).trim()) entry.code = String(e.code).trim().slice(0, 40);
+      if (e.name != null && String(e.name).trim()) entry.name = String(e.name).trim().slice(0, 200);
+      if (e.qty != null) {
+        const q = Number(e.qty);
+        if (!Number.isFinite(q) || q <= 0) throw new ApiError(400, `alias qty must be > 0 (${source})`);
+        entry.qty = Math.round(q * 1000) / 1000;
+      }
+      if (e.pack != null && String(e.pack).trim()) entry.pack = String(e.pack).trim().slice(0, 60);
+      if (!entry.code && !entry.name) throw new ApiError(400, `alias for ${source} needs code or name`);
+      return entry;
+    });
+    if (list.length > 0) out[source] = list.length === 1 ? list[0] : list;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
