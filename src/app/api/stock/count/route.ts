@@ -3,7 +3,7 @@ import { submitCounts, latestCounts, type CountInput } from '@/lib/stock';
 
 /**
  * POST /api/stock/count — batch counting session.
- * { counted_by?, counts: [{ product_id, qty, parts?, note?, container_qty? }] }
+ * { counted_by?, counts: [{ product_id, qty, parts?, note?, container_qty?, confirmed? }] }
  *
  * `qty` is ALWAYS in the product's stock unit. `container_qty` is the capacity
  * of the counting container the caller used to convert what was typed
@@ -11,6 +11,9 @@ import { submitCounts, latestCounts, type CountInput } from '@/lib/stock';
  * It must match the product as it is now: if the product gained, lost or
  * changed its container in the meantime, the numbers were typed against
  * another scale, the whole batch is refused with 409 and nothing is written.
+ *
+ * `confirmed: true` = «Quantidade certa»: `qty` is ignored and the count
+ * stores the stock level as it is at that moment (no movement, delta 0).
  *
  * The batch is one transaction: every entry stores a stock_counts history row
  * and adjusts the level, or none does. `counted` lists the rows written.
@@ -22,7 +25,8 @@ export const POST = withApi(async (req) => {
   }
   const counts: CountInput[] = (body.counts as Record<string, unknown>[]).map((c, i) => {
     const productId = Number(c?.product_id);
-    const qty = Number(c?.qty);
+    const confirmed = c?.confirmed === true;
+    const qty = confirmed ? 0 : Number(c?.qty);
     if (!Number.isInteger(productId) || !Number.isFinite(qty) || qty < 0) {
       throw new ApiError(400, `counts[${i}] needs product_id and a qty >= 0`);
     }
@@ -39,6 +43,7 @@ export const POST = withApi(async (req) => {
       parts: (c.parts as Record<string, number>) ?? null,
       note: (c.note as string) ?? null,
       containerQty,
+      confirmed,
     };
   });
   const results = await submitCounts(counts, (body.counted_by as string) ?? null);

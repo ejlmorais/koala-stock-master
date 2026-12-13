@@ -67,7 +67,18 @@ export interface CountInput {
    * cl); null/absent = counted directly in the stock unit.
    */
   containerQty?: number | null;
+  /**
+   * «Quantidade certa»: whoever counted confirms that the stock the system
+   * shows is what is really there. `qty` is ignored — the count stores the
+   * level read INSIDE the transaction (after the lock), so a sale synced
+   * between the page loading and the save is never undone. A negative level
+   * cannot be confirmed: that product is skipped (not in the result).
+   */
+  confirmed?: boolean;
 }
+
+/** Note stored on confirmed counts — the discrepancy report reads it back. */
+export const CONFIRMED_NOTE = 'Quantidade certa';
 
 function sameCapacity(a: number | null, b: number | null): boolean {
   if (a === null || b === null) return a === b;
@@ -98,6 +109,8 @@ const REGIME_CHANGED =
  *    count, movement and level are written by a single statement that reads
  *    the level after the lock — two simultaneous counts of the same product
  *    end at the value of the last one, never at a mix of both.
+ *
+ * Entries with `confirmed` store the level as it is (see CountInput).
  *
  * Unknown or inactive products are skipped; the result lists what was written.
  */
@@ -146,7 +159,8 @@ export async function submitCounts(counts: CountInput[], countedBy: string | nul
       FROM products WHERE id = ${e.c.productId}::int FOR NO KEY UPDATE`,
   );
   const writes = entries.map((e) => {
-    const note = e.c.note ?? null;
+    const confirmed = e.c.confirmed === true;
+    const note = confirmed ? CONFIRMED_NOTE : (e.c.note ?? null);
     return s`
       WITH cur AS (
         SELECT COALESCE(SUM(qty), 0) AS qty
@@ -154,27 +168,30 @@ export async function submitCounts(counts: CountInput[], countedBy: string | nul
       ), ins AS (
         INSERT INTO stock_counts
           (product_id, qty, parts, previous_qty, note, counted_by, container_qty)
-        SELECT p.id, ${e.qty}::numeric, ${e.c.parts ? JSON.stringify(e.c.parts) : null}::jsonb,
+        SELECT p.id,
+               CASE WHEN ${confirmed}::boolean THEN cur.qty ELSE ${e.qty}::numeric END,
+               ${e.c.parts ? JSON.stringify(e.c.parts) : null}::jsonb,
                cur.qty, ${note}::text, ${countedBy}::text, p.container_qty
         FROM products p, cur
         WHERE p.id = ${e.c.productId}::int AND p.active
-        RETURNING previous_qty
+          AND (NOT ${confirmed}::boolean OR cur.qty >= 0)
+        RETURNING qty, previous_qty
       ), mov AS (
         INSERT INTO stock_movements
           (product_id, area, delta, reason, ref_type, note, created_by)
-        SELECT ${e.c.productId}::int, ${e.area}::text, ${e.qty}::numeric - ins.previous_qty,
+        SELECT ${e.c.productId}::int, ${e.area}::text, ins.qty - ins.previous_qty,
                'adjustment', 'count', ${note}::text, ${countedBy}::text
         FROM ins
-        WHERE ${e.qty}::numeric - ins.previous_qty <> 0
+        WHERE ins.qty - ins.previous_qty <> 0
       ), lvl AS (
         INSERT INTO stock_levels (product_id, area, qty, updated_at)
-        SELECT ${e.c.productId}::int, ${e.area}::text, ${e.qty}::numeric - ins.previous_qty, now()
+        SELECT ${e.c.productId}::int, ${e.area}::text, ins.qty - ins.previous_qty, now()
         FROM ins
-        WHERE ${e.qty}::numeric - ins.previous_qty <> 0
+        WHERE ins.qty - ins.previous_qty <> 0
         ON CONFLICT (product_id, area)
         DO UPDATE SET qty = stock_levels.qty + EXCLUDED.qty, updated_at = now()
       )
-      SELECT previous_qty FROM ins`;
+      SELECT qty, previous_qty FROM ins`;
   });
 
   let out: unknown[];
@@ -187,16 +204,25 @@ export async function submitCounts(counts: CountInput[], countedBy: string | nul
     throw err;
   }
 
-  const results: { product_id: number; qty: number; previous: number; delta: number }[] = [];
+  const results: {
+    product_id: number;
+    qty: number;
+    previous: number;
+    delta: number;
+    confirmed: boolean;
+  }[] = [];
   entries.forEach((e, i) => {
-    const written = (out[locks.length + i] as { previous_qty: string }[] | undefined)?.[0];
-    if (!written) return; // deactivated in the meantime: nothing was written
+    const written = (out[locks.length + i] as { qty: string; previous_qty: string }[] | undefined)?.[0];
+    // Deactivated in the meantime, or confirmed with a negative level: nothing was written.
+    if (!written) return;
+    const qty = Number(written.qty);
     const previous = Number(written.previous_qty);
     results.push({
       product_id: e.c.productId,
-      qty: e.qty,
+      qty,
       previous,
-      delta: Math.round((e.qty - previous) * 1000) / 1000,
+      delta: Math.round((qty - previous) * 1000) / 1000,
+      confirmed: e.c.confirmed === true,
     });
   });
   return results;
@@ -287,12 +313,13 @@ export async function recomputeMinLevels(dry: boolean) {
   return { margin, dry, updated: changes.length, changes };
 }
 
-export async function countHistory(opts: { productId?: number; limit: number }) {
+export async function countHistory(opts: { productId?: number; limit: number; since?: string }) {
   return sql()`
     SELECT c.*, p.name AS product_name, p.unit, p.area, p.category, p.container_name
     FROM stock_counts c
     JOIN products p ON p.id = c.product_id
     WHERE (${opts.productId ?? null}::int IS NULL OR c.product_id = ${opts.productId ?? null})
+      AND (${opts.since ?? null}::timestamptz IS NULL OR c.created_at >= ${opts.since ?? null}::timestamptz)
     ORDER BY c.created_at DESC, c.id DESC
     LIMIT ${opts.limit}`;
 }
