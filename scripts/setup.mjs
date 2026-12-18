@@ -199,6 +199,17 @@ await sql`
 // voltava do servidor alterado em vários cêntimos.
 await sql`ALTER TABLE products ALTER COLUMN price_net TYPE numeric(14,6)`;
 
+// Datas de validade («AAAA-MM-DD», por ordem): opcionais, só para acompanhar o
+// que está a chegar ao fim — não mexem no stock. No máximo três por produto
+// (lotes diferentes na prateleira). Em produção: scripts/ddl-expiry.mjs.
+await sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS expiry_dates text[]`;
+await sql`ALTER TABLE products DROP CONSTRAINT IF EXISTS products_expiry_dates`;
+await sql`
+  ALTER TABLE products ADD CONSTRAINT products_expiry_dates CHECK (
+    expiry_dates IS NULL
+    OR array_to_string(expiry_dates, ',') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(,[0-9]{4}-[0-9]{2}-[0-9]{2}){0,2}$'
+  )`;
+
 // Small key/value switchboard (e.g. sales_decrement on/off).
 await sql`
   CREATE TABLE IF NOT EXISTS app_settings (

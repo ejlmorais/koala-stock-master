@@ -1,6 +1,7 @@
 import { sql, isArea } from '@/lib/db';
 import { withApi, readJson, ApiError } from '@/lib/api';
 import { parseContainer, parseCountParts, partsHaveMultiplier } from '@/lib/containers';
+import { parseExpiryDates } from '@/lib/expiry';
 
 async function getProduct(id: number) {
   const rows = await sql()`
@@ -44,6 +45,9 @@ export const GET = withApi(async (_req, params) => {
  *
  * Campos de contagem com multiplicador (`Embalagens*50`) não podem coexistir
  * com um recipiente (a capacidade seria aplicada duas vezes): 400.
+ *
+ * `expiry_dates`: lista de «AAAA-MM-DD» (máx. 3) que substitui a que lá está;
+ * null ou [] apaga. Só para acompanhar validades — não mexe no stock.
  */
 export const PATCH = withApi(async (req, params) => {
   const id = Number(params.id);
@@ -117,6 +121,11 @@ export const PATCH = withApi(async (req, params) => {
   const aliasesProvided = body.supplier_aliases !== undefined;
   const aliases = aliasesProvided ? cleanAliases(body.supplier_aliases) : null;
 
+  // Datas de validade («AAAA-MM-DD», no máximo três): só para acompanhar, não
+  // mexem no stock. Substitui a lista inteira; null ou [] apaga.
+  const expiryProvided = body.expiry_dates !== undefined;
+  const expiry = expiryProvided ? parseExpiryDates(body.expiry_dates) : null;
+
   const minProvided = body.min_level !== undefined;
   const packProvided = body.pack_size !== undefined && body.pack_size !== null;
   const packagingProvided = body.packaging !== undefined;
@@ -177,6 +186,7 @@ export const PATCH = withApi(async (req, params) => {
                             THEN ${container?.name ?? null} ELSE container_name END,
       container_qty = CASE WHEN ${touchesContainer}
                            THEN ${container?.qty ?? null}::numeric ELSE container_qty END,
+      expiry_dates = CASE WHEN ${expiryProvided} THEN ${expiry}::text[] ELSE expiry_dates END,
       active = COALESCE(${(body.active as boolean) ?? null}, active)
     WHERE id = ${id}
       -- Quem mexe no recipiente só grava se a capacidade ainda for a que leu
