@@ -2,6 +2,7 @@ import { sql, isArea } from '@/lib/db';
 import { withApi, readJson, ApiError } from '@/lib/api';
 import { parseContainer, parseCountParts, partsHaveMultiplier } from '@/lib/containers';
 import { parseExpiryDates } from '@/lib/expiry';
+import { cleanSubcategory } from '@/lib/subcategory';
 
 async function getProduct(id: number) {
   const rows = await sql()`
@@ -45,6 +46,9 @@ export const GET = withApi(async (_req, params) => {
  *
  * Campos de contagem com multiplicador (`Embalagens*50`) não podem coexistir
  * com um recipiente (a capacidade seria aplicada duas vezes): 400.
+ *
+ * `subcategory`: texto livre que arruma os produtos dentro da categoria
+ * (Economato › Loiça, Limpeza, WC…); null ou "" retira-a.
  *
  * `expiry_dates`: lista de «AAAA-MM-DD» (máx. 3) que substitui a que lá está;
  * null ou [] apaga. Só para acompanhar validades — não mexe no stock.
@@ -150,6 +154,8 @@ export const PATCH = withApi(async (req, params) => {
                        ELSE min_level END,
       category = CASE WHEN ${body.category !== undefined}
                       THEN ${(body.category as string) ?? null} ELSE category END,
+      subcategory = CASE WHEN ${body.subcategory !== undefined}
+                         THEN ${cleanSubcategory(body.subcategory)} ELSE subcategory END,
       supplier = CASE WHEN ${body.supplier !== undefined}
                       THEN ${(body.supplier as string) ?? null} ELSE supplier END,
       price_net = CASE WHEN ${priceProvided}

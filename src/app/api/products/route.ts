@@ -2,6 +2,7 @@ import { sql, isArea } from '@/lib/db';
 import { withApi, readJson, requireString, ApiError } from '@/lib/api';
 import { parseContainer, parseCountParts, partsHaveMultiplier } from '@/lib/containers';
 import { parseExpiryDates } from '@/lib/expiry';
+import { cleanSubcategory } from '@/lib/subcategory';
 
 export const GET = withApi(async (req) => {
   const area = req.nextUrl.searchParams.get('area');
@@ -40,7 +41,7 @@ export const POST = withApi(async (req) => {
   const rows = await sql()`
     INSERT INTO products (name, unit, area, zonesoft_name, units_per_sale, min_level,
                           category, supplier, price_net, iva, notes, count_parts, pack_size, packaging,
-                          container_name, container_qty, expiry_dates)
+                          container_name, container_qty, expiry_dates, subcategory)
     VALUES (${name}, ${(body.unit as string) ?? 'un'}, ${area},
             ${(body.zonesoft_name as string) ?? null},
             ${(body.units_per_sale as number) ?? 1},
@@ -53,7 +54,8 @@ export const POST = withApi(async (req) => {
             ${parts}::text[],
             ${(body.pack_size as number) ?? 1},
             ${body.packaging ? JSON.stringify(body.packaging) : null}::jsonb,
-            ${container.name}, ${container.qty}, ${expiry}::text[])
+            ${container.name}, ${container.qty}, ${expiry}::text[],
+            ${cleanSubcategory(body.subcategory)})
     ON CONFLICT (name) DO NOTHING
     RETURNING *`;
   if (!rows[0]) throw new ApiError(422, `Já existe um produto chamado «${name}» (pode estar desativado).`);

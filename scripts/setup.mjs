@@ -210,6 +210,11 @@ await sql`
     OR array_to_string(expiry_dates, ',') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}(,[0-9]{4}-[0-9]{2}-[0-9]{2}){0,2}$'
   )`;
 
+// Subcategoria: texto livre, opcional, que arruma os produtos dentro da
+// categoria (Economato › Loiça, Limpeza, WC…). Em produção:
+// scripts/ddl-subcategory.mjs.
+await sql`ALTER TABLE products ADD COLUMN IF NOT EXISTS subcategory text`;
+
 // Small key/value switchboard (e.g. sales_decrement on/off).
 await sql`
   CREATE TABLE IF NOT EXISTS app_settings (
